@@ -20,7 +20,9 @@ import {
   X,
   Save,
   AlertTriangle,
+  Eye,
 } from 'lucide-react';
+import { ItemDetailsModal } from './ItemDetailsModal';
 
 interface AdminDashboardViewProps {
   sheets: DailySheet[];
@@ -94,6 +96,52 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [activeLedgerTab, setActiveLedgerTab] = useState<
     'groceries_ledger' | 'suppliers_ledger' | 'vouchers_log'
   >('groceries_ledger');
+
+  // State for Item Details Modal
+  const [detailsModalData, setDetailsModalData] = useState<{
+    isOpen: boolean;
+    partyType: 'grocery' | 'supplier';
+    partyName: string;
+    partyCode?: string;
+    partyId: string;
+    date: string;
+    dayName?: string;
+    sheet: DailySheet | null;
+    postedAmount: number;
+  }>({
+    isOpen: false,
+    partyType: 'grocery',
+    partyName: '',
+    partyId: '',
+    date: '',
+    sheet: null,
+    postedAmount: 0,
+  });
+
+  const handleOpenItemDetails = (
+    partyType: 'grocery' | 'supplier',
+    party: Grocery | Supplier | undefined,
+    row: any
+  ) => {
+    if (!party) return;
+    const rowDate = (row.date || '').slice(0, 10);
+    const matchedSheet =
+      sheets.find((s) => s.id === row.sheetId) ||
+      sheets.find((s) => (s.date || '').slice(0, 10) === rowDate) ||
+      null;
+
+    setDetailsModalData({
+      isOpen: true,
+      partyType,
+      partyName: party.name,
+      partyCode: 'code' in party ? party.code : undefined,
+      partyId: party.id,
+      date: row.date,
+      dayName: row.dayName || matchedSheet?.dayName,
+      sheet: matchedSheet,
+      postedAmount: Number(row.debit) || 0,
+    });
+  };
 
   const [selectedGroceryId, setSelectedGroceryId] = useState<string>(groceries[0]?.id || '');
   const [selectedSupplierId, setSelectedSupplierId] = useState<string>(suppliers[0]?.id || '');
@@ -330,6 +378,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           debit: totalAmount,
           credit: 0,
           balance: 0,
+          sheetId: sheet.id,
+          dayName: sheet.dayName,
+          type: 'sheet',
         });
       }
     });
@@ -402,6 +453,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           debit: totalCost,
           credit: 0,
           balance: 0,
+          sheetId: sheet.id,
+          dayName: sheet.dayName,
+          type: 'sheet',
         });
       }
     });
@@ -743,7 +797,22 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           )}
                         </span>
                       </td>
-                      <td className="p-2.5 font-medium text-slate-900">{row.description}</td>
+                      <td className="p-2.5 font-medium text-slate-900">
+                        <div className="flex flex-col items-start gap-1">
+                          <span>{row.description}</span>
+                          {(row.type === 'sheet' || row.description.includes('أصناف') || row.description.includes('كشف') || row.description.includes('مسحوبات')) && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenItemDetails('grocery', selectedGrocery, row)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer shadow-2xs active:scale-95"
+                              title="عرض تفاصيل أصناف هذا الكشف"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>📄 تفصيل الكشف</span>
+                            </button>
+                          )}
+                        </div>
+                      </td>
                       <td className="p-2.5 text-center font-mono tabular-nums text-slate-800">
                         {row.debit > 0 ? `${row.debit.toLocaleString()} ر.ي` : '-'}
                       </td>
@@ -891,7 +960,22 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           )}
                         </span>
                       </td>
-                      <td className="p-2.5 font-medium text-slate-900">{row.description}</td>
+                      <td className="p-2.5 font-medium text-slate-900">
+                        <div className="flex flex-col items-start gap-1">
+                          <span>{row.description}</span>
+                          {(row.type === 'sheet' || row.description.includes('توريد') || row.description.includes('كشف')) && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenItemDetails('supplier', selectedSupplier, row)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer shadow-2xs active:scale-95"
+                              title="عرض تفاصيل توريدات هذا الكشف"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>📄 تفصيل الكشف</span>
+                            </button>
+                          )}
+                        </div>
+                      </td>
                       <td className="p-2.5 text-center font-mono tabular-nums text-slate-800">
                         {row.debit > 0 ? `${row.debit.toLocaleString()} ر.ي` : '-'}
                       </td>
@@ -1361,6 +1445,19 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           </div>
         </div>
       )}
+      {/* Item Details Modal */}
+      <ItemDetailsModal
+        isOpen={detailsModalData.isOpen}
+        onClose={() => setDetailsModalData((prev) => ({ ...prev, isOpen: false }))}
+        partyType={detailsModalData.partyType}
+        partyName={detailsModalData.partyName}
+        partyCode={detailsModalData.partyCode}
+        partyId={detailsModalData.partyId}
+        date={detailsModalData.date}
+        dayName={detailsModalData.dayName}
+        sheet={detailsModalData.sheet}
+        postedAmount={detailsModalData.postedAmount}
+      />
     </div>
   );
 };

@@ -12,7 +12,9 @@ import {
   Calendar,
   Lock,
   Search,
+  Eye,
 } from 'lucide-react';
+import { ItemDetailsModal } from './ItemDetailsModal';
 
 interface GroceryPortalViewProps {
   groceries: Grocery[];
@@ -50,6 +52,36 @@ export const GroceryPortalView: React.FC<GroceryPortalViewProps> = ({
     currentUser?.role === 'grocery' && currentUser.groceryId
       ? currentUser.groceryId
       : groceries[0]?.id || '';
+
+  // State for Item Details Modal
+  const [detailsModalData, setDetailsModalData] = useState<{
+    isOpen: boolean;
+    date: string;
+    dayName?: string;
+    sheet: DailySheet | null;
+    postedAmount: number;
+  }>({
+    isOpen: false,
+    date: '',
+    sheet: null,
+    postedAmount: 0,
+  });
+
+  const handleOpenItemDetails = (row: any) => {
+    const rowDate = (row.date || '').slice(0, 10);
+    const matchedSheet =
+      sheets.find((s) => s.id === row.sheetId) ||
+      sheets.find((s) => (s.date || '').slice(0, 10) === rowDate) ||
+      null;
+
+    setDetailsModalData({
+      isOpen: true,
+      date: row.date,
+      dayName: row.dayName || matchedSheet?.dayName,
+      sheet: matchedSheet,
+      postedAmount: Number(row.debit) || 0,
+    });
+  };
 
   const [selectedGroceryId, setSelectedGroceryId] = useState<string>(defaultGId);
   const [activeTab, setActiveTab] = useState<'today_delivery' | 'statement'>('today_delivery');
@@ -118,6 +150,9 @@ export const GroceryPortalView: React.FC<GroceryPortalViewProps> = ({
           debit: sumAmount,
           credit: 0,
           balance: 0,
+          sheetId: sheet.id,
+          dayName: sheet.dayName,
+          type: 'sheet',
         });
       }
     });
@@ -485,7 +520,22 @@ export const GroceryPortalView: React.FC<GroceryPortalViewProps> = ({
                           )}
                         </span>
                       </td>
-                      <td className="p-2.5 font-medium text-slate-900">{row.description}</td>
+                      <td className="p-2.5 font-medium text-slate-900">
+                        <div className="flex flex-col items-start gap-1">
+                          <span>{row.description}</span>
+                          {(row.type === 'sheet' || row.description.includes('أصناف') || row.description.includes('كشف') || row.description.includes('فاتورة')) && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenItemDetails(row)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer shadow-2xs active:scale-95"
+                              title="عرض تفاصيل أصناف هذه الفاتورة"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>📄 تفصيل الكشف</span>
+                            </button>
+                          )}
+                        </div>
+                      </td>
                       <td className="p-2.5 text-center font-mono tabular-nums text-slate-800">
                         {row.debit > 0 ? `${row.debit.toLocaleString()} ر.ي` : '-'}
                       </td>
@@ -503,6 +553,21 @@ export const GroceryPortalView: React.FC<GroceryPortalViewProps> = ({
           </div>
         )}
       </div>
+      {/* Item Details Modal */}
+      {selectedGrocery && (
+        <ItemDetailsModal
+          isOpen={detailsModalData.isOpen}
+          onClose={() => setDetailsModalData((prev) => ({ ...prev, isOpen: false }))}
+          partyType="grocery"
+          partyName={selectedGrocery.name}
+          partyCode={selectedGrocery.code}
+          partyId={selectedGrocery.id}
+          date={detailsModalData.date}
+          dayName={detailsModalData.dayName}
+          sheet={detailsModalData.sheet}
+          postedAmount={detailsModalData.postedAmount}
+        />
+      )}
     </div>
   );
 };
