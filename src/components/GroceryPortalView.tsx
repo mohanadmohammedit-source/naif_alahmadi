@@ -125,6 +125,9 @@ export const GroceryPortalView: React.FC<GroceryPortalViewProps> = ({
       debit: number;
       credit: number;
       balance: number;
+      sheetId?: string;
+      dayName?: string;
+      type?: string;
     }[] = [];
 
     let running = 0;

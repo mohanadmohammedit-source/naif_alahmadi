@@ -7,7 +7,14 @@ import {
   VegetableItem,
   SystemSettings,
 } from '../types';
-import { getYemenNow, extractTime12, getArabicDayName } from '../services/storage';
+import {
+  getYemenNow,
+  extractTime12,
+  getArabicDayName,
+  normalizeItemName,
+  deduplicateCatalogItems,
+  deduplicateOpenSheetRows,
+} from '../services/storage';
 import {
   Save,
   Plus,
@@ -203,10 +210,19 @@ export const WorkerView: React.FC<WorkerViewProps> = ({
     recalculateAndSave(updatedRows);
   };
 
-  // Add existing product from catalog to current sheet (allows multiple independent rows)
+  // Add existing product from catalog to current sheet (prevents duplicate row for same product)
   const handleAddProductToSheet = (itemId: string) => {
     const item = items.find((it) => it.id === itemId);
     if (!item) return;
+
+    const normTarget = normalizeItemName(item.name);
+    const alreadyExists = sheet.rows.some(
+      (r) => r.itemId === item.id || normalizeItemName(r.itemName) === normTarget
+    );
+    if (alreadyExists) {
+      alert(`⚠️ الصنف "${item.name}" موجود بالفعل في الكشف الحالي ولا يمكن تكراره.`);
+      return;
+    }
 
     const uniqueRowId = `row_${sheet.date}_${item.id}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
 
@@ -234,13 +250,28 @@ export const WorkerView: React.FC<WorkerViewProps> = ({
     onAddAuditLog('إضافة منتج للكشف', item.name, '', `سعر البيع الافتراضي: ${item.defaultSalePrice} ر.ي`);
   };
 
-  // Change Item directly from the table or card row (allows selecting same item for different supplier/price)
+  // Change Item directly from the table or card row (blocks accidental duplication of an existing item in the same sheet)
   const handleRowItemChange = (rowId: string, newItemId: string) => {
     if (isLocked) return;
     const selectedItem = items.find((it) => it.id === newItemId);
     if (!selectedItem) return;
 
-    const oldItemName = sheet.rows.find((r) => r.id === rowId)?.itemName || '';
+    const currentRow = sheet.rows.find((r) => r.id === rowId);
+    const normTarget = normalizeItemName(selectedItem.name);
+    const duplicateRow = sheet.rows.find(
+      (r) =>
+        r.id !== rowId &&
+        !String(r.supplierName || '').includes('(مورد إضافي)') &&
+        (r.itemId === selectedItem.id || normalizeItemName(r.itemName) === normTarget)
+    );
+    if (duplicateRow) {
+      alert(
+        `⚠️ الصنف "${selectedItem.name}" موجود بالفعل في السطر (${sheet.rows.indexOf(duplicateRow) + 1}). لا يمكن تكرار نفس الصنف مرتين في الكشف.`
+      );
+      return;
+    }
+
+    const oldItemName = currentRow?.itemName || '';
 
     const updatedRows = sheet.rows.map((row) => {
       if (row.id !== rowId) return row;
@@ -386,9 +417,10 @@ export const WorkerView: React.FC<WorkerViewProps> = ({
 
   // Save Night Orders & Auto Generate Morning Sort Sheet with direct database persistence
   const handleSaveNightOrders = async () => {
-    const totalQty = sheet.rows.reduce((sum, r) => sum + r.totalQuantity, 0);
+    const cleanBaseRows = sheet.status !== 'settled' ? deduplicateOpenSheetRows(sheet.rows) : sheet.rows;
+    const totalQty = cleanBaseRows.reduce((sum, r) => sum + r.totalQuantity, 0);
 
-    const updatedRows = sheet.rows.map((row) => {
+    const updatedRows = cleanBaseRows.map((row) => {
       const morningSorted = { ...row.morningSorted };
       groceries.forEach((g) => {
         const q = row.quantities[g.id] || 0;
@@ -578,9 +610,16 @@ export const WorkerView: React.FC<WorkerViewProps> = ({
     };
   });
 
+  const uniqueCatalogItems = deduplicateCatalogItems(items);
+
   // Available master products not yet present in today's sheet
-  const availableItemsToAdd = items.filter(
-    (item) => !sheet.rows.some((r) => r.itemId === item.id || r.itemName === item.name)
+  const availableItemsToAdd = uniqueCatalogItems.filter(
+    (item) =>
+      !sheet.rows.some(
+        (r) =>
+          r.itemId === item.id ||
+          normalizeItemName(r.itemName) === normalizeItemName(item.name)
+      )
   );
 
   return (
@@ -949,12 +988,12 @@ export const WorkerView: React.FC<WorkerViewProps> = ({
                                 className="font-black text-base text-slate-900 bg-transparent border-b border-dashed border-slate-300 focus:outline-none focus:border-[#006266] py-0.5 pr-1 pl-4 cursor-pointer max-w-[190px] truncate"
                                 title="اختيار الصنف من قاعدة البيانات"
                               >
-                                {items.map((it) => (
+                                {uniqueCatalogItems.map((it) => (
                                   <option key={it.id} value={it.id}>
                                     {it.name} ({it.unit})
                                   </option>
                                 ))}
-                                {!items.some((it) => it.id === row.itemId) && (
+                                {!uniqueCatalogItems.some((it) => it.id === row.itemId) && (
                                   <option value={row.itemId}>
                                     {row.itemName} ({row.unit})
                                   </option>
@@ -1224,12 +1263,12 @@ export const WorkerView: React.FC<WorkerViewProps> = ({
                               className="text-xs font-black text-slate-900 bg-white border border-slate-300 rounded-lg py-1 px-2 focus:outline-none focus:ring-1 focus:ring-[#006266] cursor-pointer max-w-[160px] truncate"
                               title="اختيار الصنف من قاعدة البيانات"
                             >
-                              {items.map((it) => (
+                              {uniqueCatalogItems.map((it) => (
                                 <option key={it.id} value={it.id}>
                                   {it.name} ({it.unit})
                                 </option>
                               ))}
-                              {!items.some((it) => it.id === row.itemId) && (
+                              {!uniqueCatalogItems.some((it) => it.id === row.itemId) && (
                                 <option value={row.itemId}>
                                   {row.itemName} ({row.unit})
                                 </option>

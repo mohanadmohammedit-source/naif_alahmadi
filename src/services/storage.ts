@@ -256,9 +256,136 @@ export function getEffectiveMarketDate(rolloverHour = 18): {
   };
 }
 
+export function normalizeItemName(name: string): string {
+  return String(name ?? '')
+    .trim()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+export function deduplicateCatalogItems(items: VegetableItem[]): VegetableItem[] {
+  if (!Array.isArray(items)) return [];
+  const seenByKey = new Map<string, VegetableItem>();
+  const seenIds = new Set<string>();
+
+  for (const item of items) {
+    if (!item) continue;
+    const norm = normalizeItemName(item.name);
+    const key = norm || `id:${item.id}`;
+    if (seenIds.has(item.id)) continue;
+
+    const existing = seenByKey.get(key);
+    if (!existing) {
+      seenByKey.set(key, { ...item, name: item.name.trim() });
+      seenIds.add(item.id);
+    } else if ((Number(existing.defaultCostPrice) || 0) === 0 && (Number(item.defaultCostPrice) || 0) > 0) {
+      seenByKey.set(key, {
+        ...existing,
+        defaultCostPrice: item.defaultCostPrice,
+        defaultSalePrice: item.defaultSalePrice || item.defaultCostPrice,
+      });
+    }
+  }
+  return Array.from(seenByKey.values());
+}
+
+export function deduplicateOpenSheetRows(rows: DailyOrderRow[]): DailyOrderRow[] {
+  if (!Array.isArray(rows)) return [];
+  const result: DailyOrderRow[] = [];
+  const indexByKey = new Map<string, number>();
+
+  const rowHasQuantities = (r: DailyOrderRow): boolean => {
+    if ((Number(r.totalQuantity) || 0) > 0) return true;
+    return Object.values(r.quantities || {}).some((q) => (Number(q) || 0) > 0);
+  };
+
+  for (const row of rows) {
+    if (!row) continue;
+    const isExplicitAdditionalSupplier = String(row.supplierName || '').includes('(مورد إضافي)');
+    const norm = normalizeItemName(row.itemName) || `id:${row.itemId}`;
+    const key = isExplicitAdditionalSupplier ? `split:${row.id}` : norm;
+
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, result.length);
+      result.push(row);
+      continue;
+    }
+
+    const existing = result[existingIdx];
+    const existingHasQty = rowHasQuantities(existing);
+    const currentHasQty = rowHasQuantities(row);
+
+    // If both have quantities for DIFFERENT suppliers, preserve both intentional supplier rows
+    if (
+      existingHasQty &&
+      currentHasQty &&
+      existing.supplierId &&
+      row.supplierId &&
+      existing.supplierId !== row.supplierId
+    ) {
+      result.push(row);
+      continue;
+    }
+
+    // If existing is empty and incoming has quantities, replace existing with incoming
+    if (!existingHasQty && currentHasQty) {
+      result[existingIdx] = row;
+      continue;
+    }
+
+    // If incoming is empty, drop the empty duplicate (preserve non-zero costPrice if existing was 0)
+    if (!currentHasQty) {
+      if ((Number(existing.costPrice) || 0) === 0 && (Number(row.costPrice) || 0) > 0) {
+        result[existingIdx] = {
+          ...existing,
+          costPrice: row.costPrice,
+          salePrice: row.costPrice,
+        };
+      }
+      continue;
+    }
+
+    // Both have quantities for the same supplier: merge quantities cleanly without losing data
+    const mergedQuantities: Record<string, number> = { ...(existing.quantities || {}) };
+    Object.entries(row.quantities || {}).forEach(([gId, qVal]) => {
+      const sumQ = (Number(mergedQuantities[gId]) || 0) + (Number(qVal) || 0);
+      mergedQuantities[gId] = Math.round(sumQ * 100) / 100;
+    });
+    const sumGroceryQty =
+      Math.round(
+        Object.values(mergedQuantities).reduce((acc, q) => acc + (Number(q) || 0), 0) * 100
+      ) / 100;
+    const totalQuantity =
+      sumGroceryQty > 0
+        ? sumGroceryQty
+        : Math.round(((Number(existing.totalQuantity) || 0) + (Number(row.totalQuantity) || 0)) * 100) / 100;
+    const costPrice = (Number(existing.costPrice) || 0) > 0 ? Number(existing.costPrice) : Number(row.costPrice) || 0;
+    const totalCost = Math.round(totalQuantity * costPrice * 100) / 100;
+
+    result[existingIdx] = {
+      ...existing,
+      quantities: mergedQuantities,
+      totalQuantity,
+      costPrice,
+      salePrice: costPrice,
+      totalCost,
+      totalSale: totalCost,
+      profit: 0,
+    };
+  }
+
+  return result;
+}
+
 // Generate clean fresh rows with 0 initial quantity for a new day
 export function generateCleanRows(items: VegetableItem[], suppliers: Supplier[], groceries: Grocery[], dateStr: string): DailyOrderRow[] {
-  return items.map((item, index) => {
+  const uniqueItems = deduplicateCatalogItems(items);
+  return uniqueItems.map((item, index) => {
     let supplier = suppliers[0];
     if (['بصل', 'بطاط'].includes(item.name)) supplier = suppliers[1] || suppliers[0];
     else if (['كوسه', 'باميه', 'اسود'].includes(item.name)) supplier = suppliers[2] || suppliers[0];
@@ -500,10 +627,10 @@ export const StorageService = {
   },
 
   getItems(): VegetableItem[] {
-    return loadFromStorage(STORAGE_KEYS.ITEMS, INITIAL_ITEMS);
+    return deduplicateCatalogItems(loadFromStorage(STORAGE_KEYS.ITEMS, INITIAL_ITEMS));
   },
   saveItems(items: VegetableItem[]): void {
-    saveToStorage(STORAGE_KEYS.ITEMS, items);
+    saveToStorage(STORAGE_KEYS.ITEMS, deduplicateCatalogItems(items));
   },
 
   getDailySheets(): DailySheet[] {
@@ -571,10 +698,11 @@ export const StorageService = {
         saveToStorage(STORAGE_KEYS.DAILY_SHEETS, sheets);
       }
     } else {
-      // Preserve active un-settled sheet rows exactly as saved - NEVER auto-inject missing items or resurrect deleted rows
+      // Preserve active un-settled sheet rows while deduplicating accidental duplicate rows (never touch settled sheets)
       sheets = sheets.map((s) => {
-        if (s.status !== 'settled' && !Array.isArray(s.rows)) {
-          return { ...s, rows: [] };
+        if (s.status !== 'settled') {
+          const safeRows = Array.isArray(s.rows) ? deduplicateOpenSheetRows(s.rows) : [];
+          return { ...s, rows: safeRows };
         }
         return s;
       });
@@ -1387,6 +1515,33 @@ export const StorageService = {
           memCache[sKey] = kvMap[sKey];
           lastSynced[sKey] = cloudC;
           changed.push(sKey);
+        }
+      }
+
+      // Deduplicate catalog items on sync (never modifies settled sheets or financial records)
+      if (Array.isArray(memCache[STORAGE_KEYS.ITEMS])) {
+        const dedupedItems = deduplicateCatalogItems(memCache[STORAGE_KEYS.ITEMS]);
+        if (dedupedItems.length !== memCache[STORAGE_KEYS.ITEMS].length) {
+          memCache[STORAGE_KEYS.ITEMS] = dedupedItems;
+          if (!changed.includes(STORAGE_KEYS.ITEMS)) changed.push(STORAGE_KEYS.ITEMS);
+        }
+      }
+
+      // Deduplicate rows ONLY on open (non-settled) sheets
+      if (Array.isArray(memCache[STORAGE_KEYS.DAILY_SHEETS])) {
+        let openSheetChanged = false;
+        const cleanedSheets = (memCache[STORAGE_KEYS.DAILY_SHEETS] as DailySheet[]).map((s) => {
+          if (s.status === 'settled' || !Array.isArray(s.rows)) return s;
+          const dedupedRows = deduplicateOpenSheetRows(s.rows);
+          if (dedupedRows.length !== s.rows.length) {
+            openSheetChanged = true;
+            return { ...s, rows: dedupedRows };
+          }
+          return s;
+        });
+        if (openSheetChanged) {
+          memCache[STORAGE_KEYS.DAILY_SHEETS] = cleanedSheets;
+          if (!changed.includes(STORAGE_KEYS.DAILY_SHEETS)) changed.push(STORAGE_KEYS.DAILY_SHEETS);
         }
       }
 

@@ -138,3 +138,82 @@ export interface AuthSession {
   loggedAt: string;
   rememberDevice: boolean;
 }
+
+export interface BackupScheduleConfig {
+  enabled: boolean;
+  intervalDays: number; // 1 = daily, 2 = every 2 days, etc.
+  timeOfDay: string; // "HH:mm" in Yemen timezone
+  lastRunDate?: string; // YYYY-MM-DD
+  lastRunAt?: string; // human readable timestamp
+  lastStatus?: 'success' | 'error' | 'pending_auth';
+  lastError?: string;
+}
+
+export interface BackupRecordEntry {
+  id: string;
+  sequenceNumber: number;
+  target: 'cloud' | 'local';
+  trigger: 'manual' | 'scheduled' | 'pre_restore';
+  status?: 'success' | 'error' | 'pending_auth';
+  errorMessage?: string;
+  fileName: string;
+  createdAt: string;
+  yemenDate: string;
+  yemenTime: string;
+  createdBy: string;
+  sizeBytes: number;
+  driveFileId?: string;
+  folderName?: string;
+  counts: {
+    groceries: number;
+    suppliers: number;
+    items: number;
+    dailySheets: number;
+    vouchers: number;
+    auditLogs: number;
+    users: number;
+  };
+}
+
+export interface BackupConfig {
+  folderName: string;
+  nextCloudSequence: number;
+  nextLocalSequence: number;
+  cloudSchedule: BackupScheduleConfig;
+  localSchedule: BackupScheduleConfig;
+  backupOnSettle: boolean;
+  history: BackupRecordEntry[];
+}
+
+export interface BackupSnapshot {
+  version: string;
+  app: string;
+  sequenceNumber: number;
+  target: 'cloud' | 'local';
+  trigger: 'manual' | 'scheduled' | 'pre_restore';
+  fileName: string;
+  createdAt: string;
+  yemenDate: string;
+  yemenTime: string;
+  createdBy: string;
+  counts: {
+    groceries: number;
+    suppliers: number;
+    items: number;
+    dailySheets: number;
+    vouchers: number;
+    auditLogs: number;
+    users: number;
+  };
+  data: {
+    groceries: Grocery[];
+    suppliers: Supplier[];
+    items: VegetableItem[];
+    dailySheets: DailySheet[];
+    vouchers: Voucher[];
+    auditLogs: AuditLog[];
+    settings: SystemSettings;
+    users: UserAccount[];
+  };
+}
+

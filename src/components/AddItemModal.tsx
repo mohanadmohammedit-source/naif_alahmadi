@@ -1,14 +1,23 @@
 import React, { useState } from 'react';
-import { X, Plus, Package } from 'lucide-react';
-import { VegetableItem } from '../types';
+import { X, Plus, Package, AlertTriangle } from 'lucide-react';
+import { DailyOrderRow, VegetableItem } from '../types';
+import { normalizeItemName } from '../services/storage';
 
 interface AddItemModalProps {
   isOpen: boolean;
   onClose: () => void;
   onAddItem: (item: Omit<VegetableItem, 'id'>) => void;
+  existingItems?: VegetableItem[];
+  existingSheetRows?: DailyOrderRow[];
 }
 
-export const AddItemModal: React.FC<AddItemModalProps> = ({ isOpen, onClose, onAddItem }) => {
+export const AddItemModal: React.FC<AddItemModalProps> = ({
+  isOpen,
+  onClose,
+  onAddItem,
+  existingItems = [],
+  existingSheetRows = [],
+}) => {
   const [name, setName] = useState('');
   const [unit, setUnit] = useState('سلة');
   const [defaultCostPrice, setDefaultCostPrice] = useState<number>(0);
@@ -16,9 +25,18 @@ export const AddItemModal: React.FC<AddItemModalProps> = ({ isOpen, onClose, onA
 
   if (!isOpen) return null;
 
+  const normInput = normalizeItemName(name);
+  const existsInSheet =
+    normInput.length > 0 &&
+    existingSheetRows.some((r) => normalizeItemName(r.itemName) === normInput);
+  const existsInCatalog =
+    normInput.length > 0 &&
+    existingItems.some((it) => normalizeItemName(it.name) === normInput);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    if (existsInSheet) return;
     onAddItem({
       name: name.trim(),
       unit,
@@ -55,6 +73,17 @@ export const AddItemModal: React.FC<AddItemModalProps> = ({ isOpen, onClose, onA
               placeholder="مثال: طماط، بطاطس، بصل..."
               className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-[#1e3799] focus:outline-none"
             />
+            {existsInSheet && (
+              <div className="mt-1.5 flex items-center gap-1.5 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2.5 py-1.5 rounded-lg">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>هذا الصنف موجود بالفعل في الكشف الحالي ولا يمكن تكراره.</span>
+              </div>
+            )}
+            {!existsInSheet && existsInCatalog && (
+              <div className="mt-1.5 text-[11px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-1.5 rounded-lg">
+                الصنف مسجل مسبقاً في الدليل، سيتم إدراجه في الكشف دون تكرار في الدليل.
+              </div>
+            )}
           </div>
 
           <div>

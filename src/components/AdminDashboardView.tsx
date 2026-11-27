@@ -351,6 +351,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       debit: number;
       credit: number;
       balance: number;
+      sheetId?: string;
+      dayName?: string;
+      type?: string;
     }[] = [];
 
     // Opening balance starts at 0.00 (no phantom hardcoded opening balance)
@@ -419,6 +422,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       debit: number;
       credit: number;
       balance: number;
+      sheetId?: string;
+      dayName?: string;
+      type?: string;
     }[] = [];
 
     let runningBalance = 0;

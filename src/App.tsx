@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useSyncExternalStore } from 'react';
+import React, { useState, useEffect, useRef, useSyncExternalStore } from 'react';
 import {
   ActivePage,
   DailySheet,
@@ -17,10 +17,35 @@ import {
   ThemeId,
   AuthSession,
   UserAccount,
+  BackupConfig,
+  BackupSnapshot,
 } from './types';
-import { StorageService, getArabicDayName, getEffectiveMarketDate, getYemenNow, generateCleanRows, STORAGE_KEYS, getSyncStatus, subscribeSyncStatus } from './services/storage';
+import {
+  StorageService,
+  getArabicDayName,
+  getEffectiveMarketDate,
+  getYemenNow,
+  generateCleanRows,
+  STORAGE_KEYS,
+  getSyncStatus,
+  subscribeSyncStatus,
+  normalizeItemName,
+  deduplicateCatalogItems,
+  deduplicateOpenSheetRows,
+} from './services/storage';
 import { AuthService } from './services/auth';
 import { SupabaseBackupService } from './services/supabaseBackup';
+import {
+  DEFAULT_BACKUP_CONFIG,
+  buildBackupSnapshot,
+  formatSequenceNumber,
+  isScheduleDue,
+  loadBackupConfigFromCloud,
+  loadBackupConfigLocal,
+  saveBackupConfig,
+} from './services/backupManager';
+import { getDriveAccessToken, uploadBackupToDrive } from './services/googleDriveBackup';
+import { saveLocalBackup } from './services/localBackup';
 import { Header } from './components/Header';
 import { WorkerView } from './components/WorkerView';
 import { AdminReportsView } from './components/AdminReportsView';
@@ -99,18 +124,40 @@ function AppInner() {
 
   // Flag indicating Manager is comprehensively editing a specific past sheet
   const [managerEditingDate, setManagerEditingDate] = useState<string | null>(null);
+  const managerEditingDateRef = useRef<string | null>(managerEditingDate);
+  managerEditingDateRef.current = managerEditingDate;
+
+  const latestDailySheetsRef = useRef<DailySheet[]>(dailySheets);
+  latestDailySheetsRef.current = dailySheets;
 
   // Automatic daily update & night rollover check (handles midnight and 18:00 night shift rollover)
   useEffect(() => {
     const checkMarketRollover = () => {
       const effective = getEffectiveMarketDate();
       const updatedSheets = StorageService.getDailySheets();
-      setDailySheets(updatedSheets);
+      const prevSheets = latestDailySheetsRef.current;
+
+      const hasSheetChanges =
+        updatedSheets.length !== prevSheets.length ||
+        updatedSheets.some((s, idx) => {
+          const p = prevSheets[idx];
+          return (
+            !p ||
+            p.id !== s.id ||
+            p.status !== s.status ||
+            p.updatedAt !== s.updatedAt ||
+            p.rows.length !== s.rows.length
+          );
+        });
+
+      if (hasSheetChanges) {
+        setDailySheets(updatedSheets);
+      }
 
       // If user hasn't explicitly navigated to an older past sheet, keep them on the active market sheet
       setCurrentWorksheetDate((prevDate) => {
         // Do not auto-advance if Manager is editing a past sheet
-        if (managerEditingDate) return prevDate;
+        if (managerEditingDateRef.current) return prevDate;
         // Do not auto-advance if there is an active un-settled sheet waiting for morning purchase/settlement
         const hasUnsettled = updatedSheets.some((s) => s.status !== 'settled');
         if (hasUnsettled) {
@@ -249,6 +296,448 @@ function AppInner() {
     setAuditLogs((prev) => [newLog, ...prev].slice(0, 300));
   };
 
+  // Backup & Restore State & Config (stored separately in app_kv without modifying existing data)
+  const [backupConfig, setBackupConfig] = useState<BackupConfig>(() => loadBackupConfigLocal());
+  const backupBusyRef = useRef(false);
+  const latestBackupContextRef = useRef({
+    backupConfig,
+    groceries,
+    suppliers,
+    items,
+    dailySheets,
+    vouchers,
+    auditLogs,
+    settings,
+    currentUser,
+    currentRole,
+  });
+  latestBackupContextRef.current = {
+    backupConfig,
+    groceries,
+    suppliers,
+    items,
+    dailySheets,
+    vouchers,
+    auditLogs,
+    settings,
+    currentUser,
+    currentRole,
+  };
+
+  useEffect(() => {
+    void loadBackupConfigFromCloud().then((loaded) => {
+      setBackupConfig(loaded);
+    });
+  }, []);
+
+  const handleUpdateBackupConfig = async (next: BackupConfig) => {
+    setBackupConfig(next);
+    await saveBackupConfig(next);
+  };
+
+  const handleRunCloudBackup = async (
+    trigger: 'manual' | 'scheduled'
+  ): Promise<{ success: boolean; message: string }> => {
+    const ctx = latestBackupContextRef.current;
+    const cfg = ctx.backupConfig;
+    const token = getDriveAccessToken();
+    const yemen = getYemenNow();
+    const seq = Math.max(1, cfg.nextCloudSequence || 1);
+
+    if (!token) {
+      const authMsg =
+        trigger === 'scheduled'
+          ? 'يتطلب تجديد جلسة Google Drive من صفحة النسخ الاحتياطي'
+          : 'يرجى ربط حساب Google Drive أو تجديد جلسة الدخول أولاً.';
+      const alreadyLoggedToday = (cfg.history || []).some(
+        (h) =>
+          h.target === 'cloud' &&
+          h.status === 'pending_auth' &&
+          h.yemenDate === yemen.dateStr &&
+          h.trigger === trigger
+      );
+      const pendingEntry = {
+        id: `bkp_cloud_auth_${Date.now()}`,
+        sequenceNumber: seq,
+        target: 'cloud' as const,
+        trigger,
+        status: 'pending_auth' as const,
+        errorMessage: authMsg,
+        fileName: '-',
+        createdAt: new Date().toISOString(),
+        yemenDate: yemen.dateStr,
+        yemenTime: yemen.time12,
+        createdBy: ctx.currentUser?.name || 'مدير النظام',
+        sizeBytes: 0,
+        folderName: cfg.folderName || 'Market_Backups',
+        counts: {
+          groceries: ctx.groceries.length,
+          suppliers: ctx.suppliers.length,
+          items: ctx.items.length,
+          dailySheets: ctx.dailySheets.length,
+          vouchers: ctx.vouchers.length,
+          auditLogs: ctx.auditLogs.length,
+          users: AuthService.getUsers().length,
+        },
+      };
+
+      const nextCfg: BackupConfig = {
+        ...cfg,
+        cloudSchedule: {
+          ...cfg.cloudSchedule,
+          lastStatus: 'pending_auth',
+          lastError: authMsg,
+        },
+        history: alreadyLoggedToday
+          ? cfg.history || []
+          : [pendingEntry, ...(cfg.history || [])].slice(0, 120),
+      };
+      await handleUpdateBackupConfig(nextCfg);
+      return {
+        success: false,
+        message: 'يرجى ربط حساب Google Drive أو تجديد جلسة الدخول أولاً.',
+      };
+    }
+
+    const { snapshot, jsonString, sizeBytes } = buildBackupSnapshot({
+      sequenceNumber: seq,
+      target: 'cloud',
+      trigger,
+      createdBy: ctx.currentUser?.name || 'مدير النظام',
+      groceries: ctx.groceries,
+      suppliers: ctx.suppliers,
+      items: ctx.items,
+      dailySheets: ctx.dailySheets,
+      vouchers: ctx.vouchers,
+      auditLogs: ctx.auditLogs,
+      settings: ctx.settings,
+      users: AuthService.getUsers(),
+    });
+
+    try {
+      const uploaded = await uploadBackupToDrive({
+        folderName: cfg.folderName || 'Market_Backups',
+        fileName: snapshot.fileName,
+        jsonContent: jsonString,
+        sequenceNumber: seq,
+      });
+
+      const entry = {
+        id: `bkp_cloud_${seq}_${Date.now()}`,
+        sequenceNumber: seq,
+        target: 'cloud' as const,
+        trigger,
+        status: 'success' as const,
+        fileName: snapshot.fileName,
+        createdAt: snapshot.createdAt,
+        yemenDate: snapshot.yemenDate,
+        yemenTime: snapshot.yemenTime,
+        createdBy: snapshot.createdBy,
+        sizeBytes,
+        driveFileId: uploaded.id,
+        folderName: cfg.folderName || 'Market_Backups',
+        counts: snapshot.counts,
+      };
+
+      const nextCfg: BackupConfig = {
+        ...cfg,
+        nextCloudSequence: seq + 1,
+        cloudSchedule: {
+          ...cfg.cloudSchedule,
+          lastRunDate: yemen.dateStr,
+          lastRunAt: `${yemen.dateStr} ${yemen.time12}`,
+          lastStatus: 'success',
+          lastError: undefined,
+        },
+        history: [entry, ...(cfg.history || [])].slice(0, 120),
+      };
+      await handleUpdateBackupConfig(nextCfg);
+
+      logAudit(
+        'نسخ احتياطي إلى Google Drive',
+        `${formatSequenceNumber(seq)} (${snapshot.fileName})`,
+        '',
+        'تم الرفع بنجاح ☁️',
+        `${trigger === 'scheduled' ? 'نسخ تلقائي مجدول' : 'نسخ يدوي'} إلى مجلد ${cfg.folderName}`
+      );
+
+      return {
+        success: true,
+        message: `تم رفع النسخة الاحتياطية ${formatSequenceNumber(seq)} إلى Google Drive (${cfg.folderName}) بنجاح.`,
+      };
+    } catch (err: any) {
+      const errMsg = err?.message || 'فشل الرفع إلى Google Drive';
+      const failedEntry = {
+        id: `bkp_cloud_err_${seq}_${Date.now()}`,
+        sequenceNumber: seq,
+        target: 'cloud' as const,
+        trigger,
+        status: 'error' as const,
+        errorMessage: errMsg,
+        fileName: snapshot.fileName,
+        createdAt: snapshot.createdAt,
+        yemenDate: snapshot.yemenDate,
+        yemenTime: snapshot.yemenTime,
+        createdBy: snapshot.createdBy,
+        sizeBytes,
+        folderName: cfg.folderName || 'Market_Backups',
+        counts: snapshot.counts,
+      };
+      const nextCfg: BackupConfig = {
+        ...cfg,
+        cloudSchedule: {
+          ...cfg.cloudSchedule,
+          lastRunDate: trigger === 'scheduled' ? yemen.dateStr : cfg.cloudSchedule.lastRunDate,
+          lastRunAt: `${yemen.dateStr} ${yemen.time12}`,
+          lastStatus: 'error',
+          lastError: errMsg,
+        },
+        history: [failedEntry, ...(cfg.history || [])].slice(0, 120),
+      };
+      await handleUpdateBackupConfig(nextCfg);
+      return { success: false, message: errMsg };
+    }
+  };
+
+  const handleRunLocalBackup = async (
+    trigger: 'manual' | 'scheduled',
+    opts?: { isUserGesture?: boolean; triggerDownloadFallback?: boolean }
+  ): Promise<{ success: boolean; message: string }> => {
+    const ctx = latestBackupContextRef.current;
+    const cfg = ctx.backupConfig;
+    const yemen = getYemenNow();
+    const seq = Math.max(1, cfg.nextLocalSequence || 1);
+
+    const { snapshot, jsonString, sizeBytes } = buildBackupSnapshot({
+      sequenceNumber: seq,
+      target: 'local',
+      trigger,
+      createdBy: ctx.currentUser?.name || 'مدير النظام',
+      groceries: ctx.groceries,
+      suppliers: ctx.suppliers,
+      items: ctx.items,
+      dailySheets: ctx.dailySheets,
+      vouchers: ctx.vouchers,
+      auditLogs: ctx.auditLogs,
+      settings: ctx.settings,
+      users: AuthService.getUsers(),
+    });
+
+    try {
+      const saved = await saveLocalBackup({
+        snapshot,
+        jsonString,
+        isUserGesture: Boolean(opts?.isUserGesture),
+        triggerDownloadFallback: Boolean(opts?.triggerDownloadFallback),
+      });
+
+      const entry = {
+        id: `bkp_local_${seq}_${Date.now()}`,
+        sequenceNumber: seq,
+        target: 'local' as const,
+        trigger,
+        status: 'success' as const,
+        fileName: snapshot.fileName,
+        createdAt: snapshot.createdAt,
+        yemenDate: snapshot.yemenDate,
+        yemenTime: snapshot.yemenTime,
+        createdBy: snapshot.createdBy,
+        sizeBytes,
+        folderName: saved.folderLabel || 'الأرشيف المحلي / التنزيلات',
+        counts: snapshot.counts,
+      };
+
+      const nextCfg: BackupConfig = {
+        ...cfg,
+        nextLocalSequence: seq + 1,
+        localSchedule: {
+          ...cfg.localSchedule,
+          lastRunDate: yemen.dateStr,
+          lastRunAt: `${yemen.dateStr} ${yemen.time12}`,
+          lastStatus: 'success',
+          lastError: undefined,
+        },
+        history: [entry, ...(cfg.history || [])].slice(0, 120),
+      };
+      await handleUpdateBackupConfig(nextCfg);
+
+      logAudit(
+        'نسخ احتياطي محلي',
+        `${formatSequenceNumber(seq)} (${snapshot.fileName})`,
+        '',
+        saved.savedToFolder ? `حفظ في المجلد (${saved.folderLabel})` : 'حفظ في الأرشيف المحلي / التنزيلات',
+        `${trigger === 'scheduled' ? 'نسخ تلقائي مجدول' : 'نسخ يدوي'}`
+      );
+
+      const whereText = saved.savedToFolder
+        ? `في مجلد (${saved.folderLabel})`
+        : saved.downloadedFile
+        ? 'في مجلد التنزيلات (Downloads) والأرشيف المحلي'
+        : 'في الأرشيف المحلي داخل الجهاز';
+
+      return {
+        success: true,
+        message: `تم حفظ النسخة المحلية ${formatSequenceNumber(seq)} بنجاح ${whereText}.`,
+      };
+    } catch (err: any) {
+      const errMsg = err?.message || 'فشل الحفظ المحلي للنسخة الاحتياطية';
+      const failedEntry = {
+        id: `bkp_local_err_${seq}_${Date.now()}`,
+        sequenceNumber: seq,
+        target: 'local' as const,
+        trigger,
+        status: 'error' as const,
+        errorMessage: errMsg,
+        fileName: snapshot.fileName,
+        createdAt: snapshot.createdAt,
+        yemenDate: snapshot.yemenDate,
+        yemenTime: snapshot.yemenTime,
+        createdBy: snapshot.createdBy,
+        sizeBytes,
+        folderName: cfg.folderName || 'Market_Backups',
+        counts: snapshot.counts,
+      };
+      const nextCfg: BackupConfig = {
+        ...cfg,
+        localSchedule: {
+          ...cfg.localSchedule,
+          lastRunDate: trigger === 'scheduled' ? yemen.dateStr : cfg.localSchedule.lastRunDate,
+          lastRunAt: `${yemen.dateStr} ${yemen.time12}`,
+          lastStatus: 'error',
+          lastError: errMsg,
+        },
+        history: [failedEntry, ...(cfg.history || [])].slice(0, 120),
+      };
+      await handleUpdateBackupConfig(nextCfg);
+      return { success: false, message: errMsg };
+    }
+  };
+
+  const handleRestoreFromSnapshot = async (
+    snapshot: BackupSnapshot,
+    sourceLabel: string
+  ): Promise<{ success: boolean; message: string }> => {
+    if (currentRole !== 'admin') {
+      return {
+        success: false,
+        message: '⛔ غير مصرح: استرجاع النسخ الاحتياطية مخصص لمدير النظام فقط.',
+      };
+    }
+
+    try {
+      // 1. Save automatic pre-restore safety snapshot locally
+      const safety = buildBackupSnapshot({
+        sequenceNumber: backupConfig.nextLocalSequence || 1,
+        target: 'local',
+        trigger: 'pre_restore',
+        createdBy: currentUser?.name || 'مدير النظام',
+        groceries,
+        suppliers,
+        items,
+        dailySheets,
+        vouchers,
+        auditLogs,
+        settings,
+        users: AuthService.getUsers(),
+      });
+      await saveLocalBackup({
+        snapshot: safety.snapshot,
+        jsonString: safety.jsonString,
+        isUserGesture: true,
+        triggerDownloadFallback: false,
+      });
+
+      // 2. Apply restored snapshot to StorageService and React state
+      const yemen = getYemenNow();
+      const restoreAudit: AuditLog = {
+        id: `log_${Date.now()}_restore`,
+        timestamp: `${yemen.dateStr} ${yemen.time24}`,
+        user: currentUser?.name || 'مدير النظام',
+        role: 'admin',
+        action: 'استرجاع نسخة احتياطية كاملة',
+        target: `${formatSequenceNumber(snapshot.sequenceNumber)} (${sourceLabel})`,
+        oldValue: `${dailySheets.length} كشف، ${vouchers.length} سند`,
+        newValue: `${snapshot.data.dailySheets.length} كشف، ${snapshot.data.vouchers.length} سند`,
+        details: `تم استرجاع النسخة المؤرخة ${snapshot.yemenDate} ${snapshot.yemenTime} مع إنشاء نسخة أمان محلية مسبقة.`,
+      };
+      const restoredLogs = [restoreAudit, ...(snapshot.data.auditLogs || [])].slice(0, 300);
+
+      StorageService.saveGroceries(snapshot.data.groceries);
+      StorageService.saveSuppliers(snapshot.data.suppliers);
+      StorageService.saveItems(snapshot.data.items);
+      StorageService.saveDailySheets(snapshot.data.dailySheets);
+      StorageService.saveVouchers(snapshot.data.vouchers);
+      StorageService.saveSettings(snapshot.data.settings);
+      StorageService.saveAuditLogs(restoredLogs);
+
+      if (Array.isArray(snapshot.data.users) && snapshot.data.users.length > 0) {
+        AuthService.saveUsers(snapshot.data.users);
+      }
+
+      const flushRes = await StorageService.flushAll();
+      if (!flushRes.success) {
+        return {
+          success: false,
+          message: `تعذر مزامنة البيانات المسترجعة مع السحابة: ${flushRes.error}`,
+        };
+      }
+
+      setGroceries(snapshot.data.groceries);
+      setSuppliers(snapshot.data.suppliers);
+      setItems(snapshot.data.items);
+      setDailySheets(snapshot.data.dailySheets);
+      setVouchers(snapshot.data.vouchers);
+      setSettings(snapshot.data.settings);
+      setAuditLogs(restoredLogs);
+      setManagerEditingDate(null);
+
+      const effective = getEffectiveMarketDate();
+      const unsettled = snapshot.data.dailySheets.find((s) => s.status !== 'settled');
+      setCurrentWorksheetDate(unsettled ? unsettled.date : effective.dateStr);
+
+      return {
+        success: true,
+        message: `تم استرجاع النسخة الاحتياطية ${formatSequenceNumber(snapshot.sequenceNumber)} من (${sourceLabel}) ومزامنة كافة البيانات بنجاح ✅`,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: `فشل استرجاع النسخة الاحتياطية: ${err?.message || 'خطأ غير متوقع'}`,
+      };
+    }
+  };
+
+  // Background Auto-Backup Scheduler (checks every 30 seconds for Admin session)
+  useEffect(() => {
+    const checkSchedules = async () => {
+      const ctx = latestBackupContextRef.current;
+      if (ctx.currentRole !== 'admin' || backupBusyRef.current) return;
+      const cfg = ctx.backupConfig;
+
+      const cloudDue = isScheduleDue(cfg.cloudSchedule);
+      const localDue = isScheduleDue(cfg.localSchedule);
+      if (!cloudDue && !localDue) return;
+
+      backupBusyRef.current = true;
+      try {
+        if (localDue) {
+          await handleRunLocalBackup('scheduled', {
+            isUserGesture: false,
+            triggerDownloadFallback: false,
+          });
+        }
+        if (cloudDue) {
+          await handleRunCloudBackup('scheduled');
+        }
+      } finally {
+        backupBusyRef.current = false;
+      }
+    };
+
+    const timer = setInterval(() => void checkSchedules(), 30000);
+    return () => clearInterval(timer);
+  }, []);
+
   // Get or Create Worksheet for Date
   const targetWorksheetDate = currentWorksheetDate;
 
@@ -319,12 +808,20 @@ function AppInner() {
       }
     }
 
-    const nextSheets = dailySheets.some((s) => s.id === sheetToSave.id)
-      ? dailySheets.map((s) => (s.id === sheetToSave.id ? sheetToSave : s))
-      : [sheetToSave, ...dailySheets];
+    const sanitizedSheet: DailySheet =
+      sheetToSave.status === 'settled'
+        ? sheetToSave
+        : {
+            ...sheetToSave,
+            rows: deduplicateOpenSheetRows(sheetToSave.rows),
+          };
+
+    const nextSheets = dailySheets.some((s) => s.id === sanitizedSheet.id)
+      ? dailySheets.map((s) => (s.id === sanitizedSheet.id ? sanitizedSheet : s))
+      : [sanitizedSheet, ...dailySheets];
 
     setDailySheets(nextSheets);
-    return await StorageService.saveDailySheetDirect(sheetToSave);
+    return await StorageService.saveDailySheetDirect(sanitizedSheet);
   };
 
   // Helper to recompute balances from all settled sheets and vouchers accurately without duplication
@@ -483,6 +980,14 @@ function AppInner() {
         logAudit('نسخ احتياطي سحابي تلقائي', `كشف ${settledSheet.date}`, 'محلي', 'سحابي في Supabase', res.message);
       }
     });
+
+    // Optional Google Drive / Local backup on settle if enabled in Backup Settings
+    if (backupConfig.backupOnSettle && currentRole === 'admin') {
+      void handleRunLocalBackup('scheduled', { isUserGesture: true, triggerDownloadFallback: false });
+      if (getDriveAccessToken()) {
+        void handleRunCloudBackup('scheduled');
+      }
+    }
 
     // Generate fresh clean blank rows (quantities = 0, total = 0, status = pending) ONLY after successful settle
     const effective = getEffectiveMarketDate();
@@ -781,14 +1286,15 @@ function AppInner() {
     return { success: true };
   };
 
-  // Add Item to System & Current Worksheet (allows multiple independent rows for same item)
+  // Add Item to System & Current Worksheet (prevents catalog and worksheet duplication)
   const handleAddItem = (newItemData: Omit<VegetableItem, 'id'>) => {
     const cleanName = newItemData.name.trim();
     if (!cleanName) return;
+    const normNewName = normalizeItemName(cleanName);
 
-    // Check if item already exists in master items catalog
+    // Check if item already exists in master items catalog using normalized Arabic matching
     const existing = items.find(
-      (it) => it.name.trim().toLowerCase() === cleanName.toLowerCase()
+      (it) => normalizeItemName(it.name) === normNewName
     );
 
     let targetItem: VegetableItem;
@@ -801,12 +1307,41 @@ function AppInner() {
         name: cleanName,
         id: `item_${Date.now()}`,
       };
-      setItems((prev) => [...prev, targetItem]);
+      setItems((prev) => deduplicateCatalogItems([...prev, targetItem]));
       logAudit('إضافة صنف جديد للدليل', targetItem.name, '', `الوحدة: ${targetItem.unit}، سعر الشراء: ${targetItem.defaultCostPrice}`);
     }
 
-    // Always create a new independent row in the active worksheet with a unique row ID
     const costPrice = Math.max(0, Number(newItemData.defaultCostPrice) || targetItem.defaultCostPrice || 0);
+
+    // Check if this item already exists in the current worksheet (do not add a duplicate row)
+    const existingRowIndex = currentSheet.rows.findIndex(
+      (r) => r.itemId === targetItem.id || normalizeItemName(r.itemName) === normNewName
+    );
+
+    if (existingRowIndex !== -1) {
+      const existingRow = currentSheet.rows[existingRowIndex];
+      if ((Number(existingRow.costPrice) || 0) === 0 && costPrice > 0) {
+        const updatedRows = currentSheet.rows.map((r, idx) => {
+          if (idx !== existingRowIndex) return r;
+          const totalCost = Math.round((Number(r.totalQuantity) || 0) * costPrice * 100) / 100;
+          return {
+            ...r,
+            costPrice,
+            salePrice: costPrice,
+            totalCost,
+            totalSale: totalCost,
+          };
+        });
+        handleUpdateSheet({
+          ...currentSheet,
+          rows: updatedRows,
+        });
+      }
+      alert(`⚠️ الصنف "${targetItem.name}" موجود بالفعل في الكشف الحالي ولم يتم تكراره.`);
+      return;
+    }
+
+    // Create row for the newly added item in the active worksheet
     const uniqueRowId = `row_${currentSheet.date}_${targetItem.id}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
 
     const newRow: DailyOrderRow = {
@@ -1076,6 +1611,14 @@ function AppInner() {
               setSuppliers((prev) => prev.map((s) => (s.id === sup.id ? sup : s)))
             }
             onDeleteSupplier={handleDeleteSupplier}
+            backupConfig={backupConfig || DEFAULT_BACKUP_CONFIG}
+            onUpdateBackupConfig={handleUpdateBackupConfig}
+            onRunCloudBackup={handleRunCloudBackup}
+            onRunLocalBackup={handleRunLocalBackup}
+            onRestoreFromSnapshot={handleRestoreFromSnapshot}
+            items={items}
+            dailySheets={dailySheets}
+            vouchers={vouchers}
           />
         )}
 
@@ -1124,6 +1667,8 @@ function AppInner() {
         isOpen={isItemModalOpen}
         onClose={() => setIsItemModalOpen(false)}
         onAddItem={handleAddItem}
+        existingItems={items}
+        existingSheetRows={currentSheet.rows}
       />
 
       <AddSupplierModal
